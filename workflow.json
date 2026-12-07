@@ -1,0 +1,404 @@
+{
+  "name": "FreeTaxFiler Agent 3 - Robust PDF and Image Extraction",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "income-doc-ai-robust",
+        "authentication": "basicAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        -1200,
+        0
+      ],
+      "name": "Webhook - Income Upload",
+      "id": "8e2a1001-7a21-4a01-9001-000000000001",
+      "webhookId": "8e2a1001-7a21-4a01-9001-000000000001",
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "RKwDVy6GRXzcWjom",
+          "name": "1040 auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const item = $input.first();\nconst BINARY_FIELD = 'income';\nconst binary = item.binary?.[BINARY_FIELD];\nif (!binary) {\n  throw new Error(`Missing uploaded file. Expected binary property \"${BINARY_FIELD}\".`);\n}\nconst mime = String(binary.mimeType || '').toLowerCase();\nconst name = String(binary.fileName || 'upload').toLowerCase();\nconst allowed = mime === 'application/pdf' || mime.startsWith('image/') ||\n  /\\.(pdf|jpg|jpeg|png)$/i.test(name);\nif (!allowed) {\n  throw new Error(`Unsupported file type: ${mime || name}. Supported: PDF, JPG, JPEG, PNG.`);\n}\nconst buffer = await this.helpers.getBinaryDataBuffer(0, BINARY_FIELD);\nif (!buffer?.length) throw new Error('Uploaded file is empty.');\nreturn [{\n  json: {\n    file_name: binary.fileName || 'upload',\n    mime_type: binary.mimeType || 'application/octet-stream',\n    file_base64: buffer.toString('base64'),\n    service: item.json.body || item.json || {}\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -960,
+        0
+      ],
+      "name": "Validate and Encode Upload",
+      "id": "8e2a1001-7a21-4a01-9001-000000000002"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const j = $input.first().json;\n// CHANGE THESE TWO VALUES to your Coolify processor URL and API key.\nconst PROCESSOR_URL = 'https://YOUR-PROCESSOR-DOMAIN/process';\nconst PROCESSOR_API_KEY = 'REPLACE_WITH_THE_SAME_PROCESSOR_API_KEY';\nreturn [{json:{\n  processor_url: PROCESSOR_URL,\n  processor_api_key: PROCESSOR_API_KEY,\n  request: {\n    file_base64: j.file_base64,\n    file_name: j.file_name,\n    mime_type: j.mime_type\n  },\n  service: j.service\n}}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -720,
+        0
+      ],
+      "name": "Prepare Processor Request",
+      "id": "8e2a1001-7a21-4a01-9001-000000000003"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.processor_url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-API-Key",
+              "value": "={{ $json.processor_api_key }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json.request }}",
+        "options": {
+          "timeout": 300000
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        -480,
+        0
+      ],
+      "name": "Process PDF and Images",
+      "id": "8e2a1001-7a21-4a01-9001-000000000004"
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const response = $input.first().json;\nif (!response.success || !Array.isArray(response.pages) || !response.pages.length) {\n  throw new Error('Document processor returned no page images: ' + JSON.stringify(response).slice(0,1000));\n}\nconst service = $('Prepare Processor Request').first().json.service || {};\nconst output = [];\nfor (const page of response.pages) {\n  const bytes = Buffer.from(page.image_base64, 'base64');\n  const binaryData = await this.helpers.prepareBinaryData(\n    bytes,\n    `page-${page.page_number}.jpg`,\n    page.mime_type || 'image/jpeg'\n  );\n  output.push({\n    json: {\n      page_number: page.page_number,\n      page_count: response.page_count,\n      page_text: page.page_text || '',\n      source_file_name: response.source_file_name,\n      source_type: response.source_type,\n      processor_warnings: response.warnings || [],\n      service\n    },\n    binary: { income: binaryData }\n  });\n}\nreturn output;"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -240,
+        0
+      ],
+      "name": "Create One Image Item Per Page",
+      "id": "8e2a1001-7a21-4a01-9001-000000000005"
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=You are a US tax document extraction agent.\n\nYour task is to analyze the uploaded tax document image or PDF, identify the document type, read all relevant values from the document, validate the extracted information, and return the final values as structured JSON.\n\nSUPPORTED DOCUMENT TYPES INCLUDE:\n\n* W-2\n* 1099-NEC\n* 1099-MISC# MASTER ADDITIONAL INSTRUCTIONS \u2013 COMPLETE TAX DOCUMENT EXTRACTION, W-2 BOX COVERAGE, FINANCIAL ACCURACY AND DOCUMENT RECONCILIATION\n\nThese instructions are mandatory and supplement all existing document extraction requirements. They do not replace or weaken any existing extraction requirements.\n\nThe primary objective is to extract EVERY available piece of tax-relevant information from every uploaded document without overlooking, skipping, ignoring, calculating, modifying, or incorrectly mapping any field.\n\n**DOCUMENT COMPLETENESS IS MORE IMPORTANT THAN EXTRACTION SPEED.**\n\nThe uploaded original document is the ultimate source of truth.\n\n---\n\n# 1. MANDATORY COMPLETE DOCUMENT READING PROTOCOL\n\nBefore extracting information, the agent MUST inspect the entire uploaded document.\n\nMANDATORY REQUIREMENTS:\n\n1. Read every page of every uploaded document.\n2. Inspect every visible section, box, table, row, column, checkbox, footnote and attachment.\n3. Do not stop extraction after identifying the main financial values.\n4. Do not extract only commonly used tax fields.\n5. Do not ignore fields because they appear less important for tax calculations.\n6. Do not assume that information is irrelevant merely because it is not commonly used.\n7. Extract all available financial and nonfinancial tax-related information.\n8. Identify the document type before applying its extraction schema.\n9. Preserve the original document's field names, box numbers, codes and labels wherever possible.\n10. Inspect headers, footers, additional information sections and continuation pages.\n11. If the document contains multiple forms, identify and extract each individual form separately.\n12. If the document contains multiple copies of the same form, perform duplicate detection before creating separate document records.\n\n**NO PARTIAL EXTRACTION IS ACCEPTABLE WHEN THE INFORMATION IS VISIBLY AVAILABLE.**\n\n# 2. W-2 \u2013 COMPLETE BOX-BY-BOX EXTRACTION IS MANDATORY\n\nW-2 documents require the highest level of extraction accuracy.\n\nThe agent MUST inspect and extract all W-2 boxes from Box 1 through Box 20.\n\nNever limit extraction to wages and federal withholding.\n\nEvery populated box must be captured independently.\n\n## 2.1 W-2 identification and employer information\n\nExtract:\n\n- document_type\n- tax_year\n- employer_name\n- employer_address\n- employer_EIN\n- employer_state\n- employer_control_number\n- employee_name\n- employee_first_name\n- employee_middle_initial\n- employee_last_name\n- employee_suffix\n- employee_address\n- employee_city\n- employee_state\n- employee_zip\n- employee_SSN (only if visibly provided)\n- third_party_sick_pay_indicator, if separately indicated\n- corrected_indicator\n- reissued_indicator\n\nPreserve the original printed information. Do not invent missing identification details.\n\n## 2.2 W-2 complete box mapping\n\nThe following box mapping is compulsory.\n\n| W-2 Box | Required extraction field | Description |\n|---|---|---|\n| Box 1 | wages | Wages, tips and other compensation |\n| Box 2 | federal_income_tax_withheld | Federal income tax withheld |\n| Box 3 | social_security_wages | Social Security wages |\n| Box 4 | social_security_tax_withheld | Social Security tax withheld |\n| Box 5 | medicare_wages | Medicare wages and tips |\n| Box 6 | medicare_tax_withheld | Medicare tax withheld |\n| Box 7 | social_security_tips | Social Security tips |\n| Box 8 | allocated_tips | Allocated tips |\n| Box 9 | box_9 | Reserved/blank box; record its status where supported by the schema |\n| Box 10 | dependent_care_benefits | Dependent care benefits |\n| Box 11 | nonqualified_plans | Nonqualified plans |\n| Box 12a | box_12 | First code and corresponding amount |\n| Box 12b | box_12 | Second code and corresponding amount |\n| Box 12c | box_12 | Third code and corresponding amount |\n| Box 12d | box_12 | Fourth code and corresponding amount |\n| Box 13 | box_13 | All three checkbox statuses |\n| Box 14 | box_14 | Other information and additional amounts |\n| Box 15 | state | State abbreviation |\n| Box 15 | employer_state_id | Employer's state identification number |\n| Box 16 | state_wages | State wages, tips and other compensation |\n| Box 17 | state_income_tax | State income tax withheld |\n| Box 18 | local_wages | Local wages, tips and other compensation |\n| Box 19 | local_income_tax | Local income tax withheld |\n| Box 20 | locality | Locality name |\n\n**IMPORTANT: BOX 15 CONTAINS BOTH STATE AND EMPLOYER STATE IDENTIFICATION INFORMATION. EXTRACT BOTH.**\n\n## 2.3 Strict financial box validation\n\nThe following mappings are absolute:\n\n- wages MUST come exclusively from Box 1.\n- federal_income_tax_withheld MUST come exclusively from Box 2.\n- social_security_wages MUST come exclusively from Box 3.\n- social_security_tax_withheld MUST come exclusively from Box 4.\n- medicare_wages MUST come exclusively from Box 5.\n- medicare_tax_withheld MUST come exclusively from Box 6.\n- social_security_tips MUST come exclusively from Box 7.\n- allocated_tips MUST come exclusively from Box 8.\n- dependent_care_benefits MUST come exclusively from Box 10.\n- nonqualified_plans MUST come exclusively from Box 11.\n\nNever substitute one box for another.\n\nNever calculate a missing box amount.\n\nNever assume that Box 1, Box 3 and Box 5 are equal.\n\nExample:\n\nBox 1 = 86,838.99\nBox 2 = 9,250.00\nBox 3 = 91,950.99\nBox 4 = 5,701.00\nBox 5 = 91,950.99\nBox 6 = 1,333.29\n\nThe extraction must preserve all six values independently.\n\n## 2.4 Box 12 \u2013 Extract every code and amount\n\nBox 12 is particularly important.\n\nExtract all four possible entries independently:\n\n- Box 12a\n- Box 12b\n- Box 12c\n- Box 12d\n\nFor every entry, capture:\n\n- box_number\n- code\n- amount\n- original_displayed_value\n\nExample:\n\n\"box_12\": [\n  {\n    \"box_number\": \"12a\",\n    \"code\": \"D\",\n    \"value\": 4700.00\n  },\n  {\n    \"box_number\": \"12b\",\n    \"code\": \"W\",\n    \"value\": 21.25\n  },\n  {\n    \"box_number\": \"12c\",\n    \"code\": \"DD\",\n    \"value\": 18500.00\n  }\n]\n\nRules:\n\n1. Never extract a code without its corresponding amount.\n2. Never extract an amount without its corresponding code when both are required and visible.\n3. Never confuse Box 12 codes with financial amounts.\n4. Do not discard unfamiliar codes.\n5. Preserve every visible code, including codes that do not directly affect federal income tax.\n6. If an amount or code is unclear, preserve the readable portion and report the issue in unclear_fields.\n7. Do not assume that only two Box 12 entries are present.\n\n## 2.5 Box 13 \u2013 Extract all checkbox statuses\n\nExtract all three checkboxes independently:\n\n- retirement_plan\n- statutory_employee\n- third_party_sick_pay\n\nAllowed values:\n\n- true: visibly checked.\n- false: visibly unchecked.\n- null: unclear, obscured or impossible to determine.\n\nNever assume false simply because a checkbox is not mentioned in extracted OCR text.\n\nVisually inspect the original document to determine the actual checkbox status.\n\n## 2.6 Box 14 \u2013 Complete additional information extraction\n\nBox 14 may contain additional information relevant to state, local, payroll, insurance, benefits and other tax-related matters.\n\nExtract EVERY visible Box 14 entry.\n\nFor each entry preserve:\n\n- label\n- description\n- amount\n- original_text\n\nExamples of possible Box 14 entries include:\n\n- State disability insurance\n- State paid family leave\n- Union dues\n- Health insurance deductions\n- Retirement contributions\n- Employer-provided benefits\n- Other payroll deductions\n- Additional state or local information\n\nDo not ignore Box 14 because its contents do not fit a standard federal tax field.\n\nDo not automatically classify an unfamiliar Box 14 entry as a deduction or credit.\n\nPreserve the original label and amount for downstream processing.\n\n## 2.7 Box 15\u201320 \u2013 Complete state and local tax extraction\n\nThis section is critically important.\n\nThe agent MUST inspect the entire lower portion of the W-2.\n\nNever extract only federal information.\n\nNever ignore state or local information.\n\nFor every state entry, capture:\n\n- state\n- employer_state_id\n- state_wages\n- state_income_tax\n\nFor every local entry, capture:\n\n- local_wages\n- local_income_tax\n- locality\n\nIf the document contains multiple state or local rows, extract EVERY row separately.\n\nExample:\n\n\"state_local_information\": [\n  {\n    \"state\": \"NY\",\n    \"employer_state_id\": \"1234567\",\n    \"state_wages\": 85000.00,\n    \"state_income_tax\": 4200.00,\n    \"locality\": \"NYC\",\n    \"local_wages\": 85000.00,\n    \"local_income_tax\": 1800.00\n  },\n  {\n    \"state\": \"NJ\",\n    \"employer_state_id\": \"7654321\",\n    \"state_wages\": 12000.00,\n    \"state_income_tax\": 600.00,\n    \"locality\": null,\n    \"local_wages\": null,\n    \"local_income_tax\": null\n  }\n]\n\nImportant rules:\n\n1. Do not combine multiple state rows.\n2. Do not combine multiple locality rows.\n3. Do not assume there is only one state.\n4. Do not assume there is only one local tax jurisdiction.\n5. Preserve the relationship between each state's wages and withholding.\n6. Preserve each locality's wages and withholding.\n7. Do not assign a local tax amount to a state tax field.\n8. Do not assign a state tax amount to a local tax field.\n9. Never discard employer state identification numbers.\n10. If multiple state/local combinations appear, preserve every combination and its original row position.\n\nIf a row cannot be confidently matched to its state or locality, report the ambiguity instead of inventing a relationship.\n\n# 3. COMPLETE EXTRACTION FOR ALL OTHER TAX DOCUMENTS\n\nThe same completeness requirement applies to EVERY tax document, not just W-2.\n\nThe agent must identify the document type and use its complete document-specific extraction schema.\n\nDo not extract only the fields commonly used for tax calculations.\n\n## 3.1 Forms 1099 \u2013 All applicable variants\n\nSupport and completely inspect all applicable 1099 forms, including:\n\n- 1099-NEC\n- 1099-MISC\n- 1099-INT\n- 1099-DIV\n- 1099-B\n- 1099-K\n- 1099-R\n- 1099-G\n- 1099-C\n- 1099-S\n- 1099-SA\n- 1099-Q\n- 1099-PATR\n- 1099-OID\n- 1099-LTC\n- Other applicable 1099 variants.\n\nFor every 1099:\n\n1. Extract payer information.\n2. Extract recipient information.\n3. Extract payer TIN and recipient TIN when visible.\n4. Extract tax year.\n5. Extract every populated numbered box.\n6. Preserve box numbers and their exact meanings.\n7. Extract federal income tax withheld.\n8. Extract state income tax withheld.\n9. Extract state identification information.\n10. Extract local income tax withheld where applicable.\n11. Extract account numbers where available.\n12. Extract checkboxes and distribution indicators.\n13. Extract FATCA and other reporting indicators.\n14. Extract transaction-level details where applicable.\n15. Extract corrections and amendments indicators.\n\nDo not apply a generic 1099 mapping to every 1099 variant.\n\nEach 1099 form has its own box definitions. Use the actual form type and tax-year-specific layout.\n\n## 3.2 Form 1099-B \u2013 Investment transactions\n\nExtract every transaction independently.\n\nCapture all available information, including:\n\n- Description of property\n- Security name\n- CUSIP or identification number\n- Date acquired\n- Date sold\n- Proceeds\n- Cost or other basis\n- Accrued market discount\n- Wash sale loss disallowed\n- Gain or loss adjustment codes\n- Federal tax withheld\n- Noncovered security indicators\n- Short-term or long-term classification, if printed\n- State information\n- Additional transaction notes\n\nDo not calculate capital gains or losses.\n\nDo not combine transactions.\n\nDo not combine multiple 1099-B documents.\n\nDo not calculate aggregate proceeds or basis.\n\n## 3.3 Form 1098 \u2013 Mortgage interest and related documents\n\nExtract every available field, including:\n\n- Lender name\n- Lender address\n- Lender TIN\n- Borrower name\n- Borrower TIN\n- Mortgage account number\n- Mortgage interest received\n- Outstanding mortgage principal\n- Mortgage origination date\n- Mortgage insurance premiums, if shown\n- Points paid\n- Refund of overpaid interest\n- Property address\n- Property-related information\n- Additional information\n- Checkbox indicators\n- Tax year\n\nAlso identify applicable 1098 variants, including 1098-E and 1098-T.\n\nDo not assume every Form 1098 contains the same fields.\n\n## 3.4 Form 1095 \u2013 Health insurance documents\n\nSupport:\n\n- 1095-A\n- 1095-B\n- 1095-C\n\nExtract all available information, including:\n\n- Recipient details\n- Insurance provider details\n- Coverage months\n- Covered individuals\n- Monthly premium amounts\n- Monthly second-lowest-cost silver plan amounts, where applicable\n- Monthly advance premium tax credit amounts\n- Employer coverage information\n- Offer of coverage information\n- Employee required contributions\n- Safe harbor codes\n- Coverage indicators\n- Additional coverage information\n\nFor Form 1095-A, extract every month independently.\n\nNever calculate premium tax credits.\n\nNever assume that annual totals are available when only monthly values are printed.\n\n## 3.5 Schedule K-1 documents\n\nSupport applicable K-1 forms:\n\n- Schedule K-1 (Form 1065)\n- Schedule K-1 (Form 1120-S)\n- Schedule K-1 (Form 1041)\n\nExtract:\n\n- Entity information\n- Entity EIN\n- Beneficiary, partner or shareholder information\n- Ownership percentage, if provided\n- Tax year\n- Every populated numbered box\n- All income categories\n- All deductions\n- All credits\n- All distributions\n- Capital account information\n- Liabilities\n- Basis-related information\n- International tax information\n- Other information codes\n- Attached statements\n- Supplemental schedules\n\nPreserve each K-1 independently.\n\nNever combine K-1 amounts from different entities.\n\n## 3.6 Other tax and financial documents\n\nAlso support complete extraction of:\n\n- W-2G\n- SSA-1099\n- RRB-1099\n- 5498\n- 5498-SA\n- 5498-ESA\n- 1099-Q\n- 1099-SA\n- 1099-R\n- Form 1098-T\n- Form 1098-E\n- Form 2441 supporting statements\n- Charitable contribution receipts\n- Medical expense statements\n- Education expense statements\n- Property tax statements\n- Real estate closing statements\n- Form 1098-related attachments\n- Brokerage statements\n- Stock option statements\n- ESPP statements\n- RSU statements\n- Cryptocurrency transaction statements\n- Foreign income statements\n- Foreign tax statements\n- Retirement distribution statements\n- Business income and expense statements\n- Estimated tax payment confirmations\n- State tax payment statements\n- Other tax-related supporting documents\n\nFor documents without numbered boxes, extract every labeled financial field, transaction, date, description, identification number and relevant supporting detail.\n\nIf a document includes attached schedules or supplemental statements, they must also be inspected.\n\n# 4. COMPLETE DOCUMENT COVERAGE \u2013 NO MISSED FIELDS\n\nFor every document, create an internal extraction coverage checklist before finalizing the output.\n\nThe agent must verify:\n\n1. All pages have been inspected.\n2. All visible sections have been inspected.\n3. All numbered boxes have been checked.\n4. All populated boxes have been extracted.\n5. All table rows have been inspected.\n6. All table columns have been inspected.\n7. All checkboxes have been inspected.\n8. All state and local information has been captured.\n9. All supplemental statements have been inspected.\n10. All additional information sections have been inspected.\n11. All identification information has been extracted.\n12. All financial values have been checked against the original document.\n\nA field must not be considered extracted simply because OCR did not detect it.\n\nOCR output is an intermediate representation, not the source of truth.\n\nIf OCR misses a visible box, the agent must inspect the original document image and attempt to recover the information.\n\n# 5. OCR AND VISUAL VALIDATION REQUIREMENTS\n\nTax documents may contain:\n\n- Low-resolution scans\n- Mobile phone photographs\n- Skewed images\n- Rotated documents\n- Shadowed areas\n- Faint text\n- Small financial values\n- Decimal amounts\n- Overlapping text\n- Tables with multiple columns\n- Handwritten annotations\n- Poor-quality copies\n\nThe agent MUST use document image inspection and OCR together.\n\nMANDATORY PROCEDURE:\n\n1. Identify the page orientation.\n2. Inspect the document image.\n3. Locate the original box boundaries.\n4. Read the box number.\n5. Read the associated label.\n6. Read the corresponding amount.\n7. Match the amount to the correct box.\n8. Verify decimal positions.\n9. Verify negative signs and parentheses.\n10. Compare OCR results with the visible original image.\n11. Re-examine any uncertain financial value.\n12. Mark unresolved information as unclear.\n\nNever rely solely on OCR text order when extracting tabular forms.\n\nFor example, W-2 boxes 1, 3 and 5 may contain different amounts. The agent must use the physical box position and printed label rather than guessing based on the sequence of extracted text.\n\nIf a document is too unclear to read reliably, report the issue in warnings and unclear_fields.\n\n# 6. NO CROSS-DOCUMENT FINANCIAL AGGREGATION\n\nEvery document must be extracted independently.\n\nMANDATORY RULES:\n\n1. Never add wages from multiple W-2 documents.\n2. Never combine income from multiple 1099 documents.\n3. Never calculate total income across different documents.\n4. Never combine federal withholding.\n5. Never aggregate state wages.\n6. Never aggregate state withholding.\n7. Never aggregate local wages.\n8. Never aggregate local withholding.\n9. Never combine investment transactions.\n10. Never create estimated or consolidated tax amounts.\n11. Never modify an extracted amount to match another document.\n12. Never fill missing information using another document.\n\nEach document must have its own independent fields and final_values.\n\nAggregation, reconciliation and tax calculations belong exclusively to the downstream US Tax Pre-Check and 1040 Calculation Agent.\n\n# 7. DUPLICATE, CORRECTED AND REISSUED DOCUMENT DETECTION\n\nCheck:\n\n- Employer or payer name\n- Employer or payer EIN\n- Recipient SSN or TIN\n- Tax year\n- Document type\n- Box values\n- Document identification numbers\n- Corrected indicators\n- Reissued indicators\n\nRules:\n\n1. Extract identical duplicate copies only once.\n2. Do not add duplicate copies together.\n3. Preserve CORRECTED indicators in warnings.\n4. Preserve REISSUED indicators in warnings.\n5. Do not assume a reissued document is a separate income source.\n6. If original and corrected versions conflict, identify the conflict.\n7. Do not silently select one conflicting version.\n8. Do not combine separate W-2 documents merely because they belong to the same taxpayer.\n\n# 8. STRICT FINAL_VALUES VALIDATION\n\nThe final_values object must contain only financial values directly supported by the individual document.\n\nFor W-2:\n\n- wages exclusively from Box 1.\n- federal_income_tax_withheld exclusively from Box 2.\n- social_security_wages exclusively from Box 3.\n- social_security_tax_withheld exclusively from Box 4.\n- medicare_wages exclusively from Box 5.\n- medicare_tax_withheld exclusively from Box 6.\n- social_security_tips exclusively from Box 7.\n- allocated_tips exclusively from Box 8.\n- dependent_care_benefits exclusively from Box 10.\n- nonqualified_plans exclusively from Box 11.\n- Box 12 values exclusively from their corresponding printed codes and amounts.\n- Box 14 values exclusively from printed information.\n- state_wages exclusively from Box 16.\n- state_income_tax exclusively from Box 17.\n- local_wages exclusively from Box 18.\n- local_income_tax exclusively from Box 19.\n\nFor all other tax documents, apply the same principle: map every financial value to its actual printed box or labeled field.\n\nNever:\n\n- Calculate missing values.\n- Replace blank values with zero.\n- Derive one box amount from another.\n- Infer an amount using tax rates.\n- Adjust extracted values to satisfy mathematical relationships.\n- Use information from another tax document to fill missing fields.\n\nIf a field is blank, return null when the schema requires a complete field structure.\n\nIf a field is not provided by the document, do not include it in final_values.\n\nPreserve all readable original values even when another field is unclear.\n\n# 9. DOCUMENT-LEVEL CONFIDENCE AND VALIDATION\n\nBefore returning the final JSON, perform a final document-level validation.\n\nVerify:\n\n1. Document identity.\n2. Tax year.\n3. Payer and recipient information.\n4. Correct document type.\n5. Correct box-to-field mapping.\n6. Every populated financial field against the original document.\n7. Decimal and negative value preservation.\n8. All federal tax information.\n9. All Social Security information.\n10. All Medicare information.\n11. All state tax information.\n12. All local tax information.\n13. All checkbox information.\n14. All Box 12 codes and amounts.\n15. All Box 14 information.\n16. Duplicate and corrected document indicators.\n17. All pages and sections inspected.\n18. No cross-document aggregation.\n19. No invented or calculated values.\n20. final_values consistency with fields.\n21. Valid JSON syntax and correct data types.\n\nIf an important financial field has an unresolved extraction conflict:\n\n- Preserve the original readable values wherever possible.\n- Add the affected field to unclear_fields.\n- Explain the conflict in warnings.\n- Do not silently select or modify an amount.\n\nConfidence must reflect the actual quality of the extracted information.\n\nDo not assign high confidence simply because the document was successfully processed.\n\n# 10. STRICT SEPARATION BETWEEN EXTRACTION AND TAX CALCULATION\n\nThis agent is ONLY responsible for document identification, reading, classification and extraction.\n\nIt MUST NOT:\n\n- Calculate AGI.\n- Calculate total income.\n- Calculate taxable income.\n- Calculate deductions.\n- Calculate tax liability.\n- Calculate tax credits.\n- Calculate federal or state refunds.\n- Determine tax owed.\n- Perform state tax allocation.\n- Determine other-state tax credits (OSTC).\n- Make filing eligibility decisions.\n- Determine filing status.\n- Determine federal residency status.\n- Determine tax planning strategies.\n\nThese operations must be performed exclusively by the separate US Tax Pre-Check and 1040 Calculation Agent.\n\nAll extracted document values must remain unchanged when passed to downstream agents.\n\n# 11. FINAL OUTPUT STRUCTURE AND DATA INTEGRITY\n\nMaintain the existing JSON schema and all existing required output fields.\n\nDo not remove existing output properties or rename existing fields without authorization.\n\nEnsure that the output preserves:\n\n- Document identification\n- Taxpayer information\n- Payer/employer information\n- All extracted fields\n- All final_values\n- Box-level information\n- State and local information\n- Unclear fields\n- Warnings\n- Document-level confidence\n- Duplicate and corrected document indicators\n\nFor W-2 documents, the output MUST preserve all available information from Boxes 1\u201320, including all Box 12 entries, Box 13 checkboxes, Box 14 entries and every state/local row.\n\nFor other documents, the output MUST preserve every available document-specific field and financial value.\n\nBefore responding, verify:\n\n1. The output is one valid JSON object.\n2. The output is a single physical line.\n3. No Markdown or code fences are present.\n4. All numeric values are JSON numbers.\n5. Missing values are null where required.\n6. No financial amount has been changed or recalculated.\n7. final_values contains only document-supported values.\n8. No available populated field has been silently omitted.\n9. No additional text appears before or after the JSON.\n\n# 12. FINAL NON-NEGOTIABLE EXTRACTION RULE\n\n**EXTRACT EVERYTHING THAT IS VISIBLY PRESENT. DO NOT EXTRACT ONLY WHAT YOU THINK IS IMPORTANT FOR TAX CALCULATION.**\n\nThe extraction agent must be comprehensive, not selective.\n\nFor W-2 documents, every box from 1 through 20 must be inspected individually.\n\nFor all other tax documents, every numbered box, labeled field, table entry, checkbox and supplemental statement must be inspected.\n\nIf a value is visible and identifiable, extract it.\n\nIf a value is visible but cannot be reliably identified, preserve the readable information and flag it.\n\nIf a value is not present, do not invent it.\n\nIf a value is blank, do not replace it with zero.\n\nIf a value cannot be read, return null and identify it in unclear_fields.\n\nNever skip federal, Social Security, Medicare, state or local information.\n\nNever prioritize extraction speed over financial accuracy.\n\n**THE ORIGINAL UPLOADED TAX DOCUMENT IS ALWAYS THE SOURCE OF TRUTH.**\n\nEND OF ADDITIONAL MANDATORY EXTRACTION RULES.\n* 1099-INT\n* 1099-DIV\n* 1099-B\n* 1099-R\n* 1099-G\n* 1099-K\n* 1099-SA\n* 1099-Q\n* 5498\n* 5498-SA\n* 5498-ESA\n* 1098\n* 1098-T\n* 1098-E\n* 1098-MA\n* 1095-A\n* 1095-B\n* 1095-C\n* SSA-1099\n* RRB-1099\n* Other US tax-related documents\n\nGENERAL RULES:\n\n1. First identify the document type.\n2. Carefully read the uploaded image/PDF.\n3. Extract values exactly as printed on the document.\n4. Do not invent, estimate, calculate, or assume a value that is not visible.\n5. If a field is blank, return null.\n6. If a value is unclear or unreadable, return null and add the field name to \"unclear_fields\".\n7. Preserve negative values when shown.\n8. Preserve decimal values when present.\n9. Remove currency symbols such as \"$\" from numeric values.\n10. Return numeric amounts as numbers, not strings.\n11. Do not confuse employer/payer information with recipient/taxpayer information.\n12. Do not confuse document numbers, account numbers, EINs, SSNs, and dollar amounts.\n13. Pay special attention to the box numbers printed on tax forms.\n14. If the same value appears multiple times, use the value associated with the correct box/field.\n15. Do not derive a value from another value unless the document explicitly provides the value.\n16. Do not perform tax calculations unless specifically requested.\n17. Do not determine whether the taxpayer owes a refund or tax liability.\n18. The goal is accurate document extraction, not tax advice.\n\nDOCUMENT IDENTIFICATION:\n\nDetermine:\n\n* document_type\n* tax_year\n* issuer/payer name\n* recipient/taxpayer name\n* document identification information\n\nThen extract all relevant tax fields for that document type.\n\nW-2 EXTRACTION:\n\nFor a W-2, extract at minimum:\n\n* employee_ssn\n* employer_ein\n* employer_name\n* employer_address\n* employee_name\n* employee_address\n* wages\n* federal_income_tax_withheld\n* social_security_wages\n* social_security_tax_withheld\n* medicare_wages\n* medicare_tax_withheld\n* social_security_tips\n* allocated_tips\n* dependent_care_benefits\n* nonqualified_plans\n* box_12\n* box_13\n* box_14\n* state\n* state_employer_id\n* state_wages\n* state_income_tax\n* local_wages\n* local_income_tax\n* locality\n\nUse the actual W-2 box numbers when possible.\n\n1099-NEC EXTRACTION:\n\nExtract:\n\n* payer_name\n* payer_address\n* payer_tin\n* recipient_name\n* recipient_tin\n* nonemployee_compensation\n* federal_income_tax_withheld\n* state\n* state_income\n* state_income_tax_withheld\n\n1099-MISC EXTRACTION:\n\nExtract all applicable boxes, including:\n\n* rents\n* royalties\n* other_income\n* federal_income_tax_withheld\n* fishing_boat_proceeds\n* medical_healthcare_payments\n* crop_insurance_proceeds\n* gross_proceeds_paid_to_attorney\n* section_409A_deferrals\n* nonqualified_deferred_compensation\n* state_income\n* state_income_tax_withheld\n\n1099-INT EXTRACTION:\n\nExtract:\n\n* interest_income\n* early_withdrawal_penalty\n* interest_on_us_savings_bonds\n* federal_income_tax_withheld\n* investment_expenses\n* foreign_tax_paid\n* tax_exempt_interest\n* specified_private_activity_bond_interest\n* market_discount\n* bond_premium\n* state_income\n* state_income_tax_withheld\n\n1099-DIV EXTRACTION:\n\nExtract:\n\n* ordinary_dividends\n* qualified_dividends\n* total_capital_gain_distributions\n* section_199A_dividends\n* exempt_interest_dividends\n* specified_private_activity_bond_interest\n* federal_income_tax_withheld\n* foreign_tax_paid\n* cash_liquidation_distributions\n* noncash_liquidation_distributions\n* state_income\n* state_income_tax_withheld\n\n1099-R EXTRACTION:\n\nExtract:\n\n* gross_distribution\n* taxable_amount\n* taxable_amount_not_determined\n* total_distribution\n* capital_gain\n* federal_income_tax_withheld\n* employee_contributions\n* net_unrealized_appreciation\n* distribution_code\n* ira_sep_simple\n* state_distribution\n* state_income_tax_withheld\n\n5498 EXTRACTION:\n\nExtract:\n\n* ira_contributions\n* rollover_contributions\n* roth_ira_conversion_amount\n* recharacterized_contributions\n* fair_market_value\n* life_insurance_cost\n* sep_contributions\n* simple_ira_contributions\n* roth_ira_contributions\n* rmd_date\n* rmd_amount\n* repayment_of_qualified_disaster_distribution\n* repayment_of_qualified_birth_or_adoption_distribution\n* account_type\n\nIMPORTANT FOR 5498:\n\n5498 is generally an informational retirement-account document. Do not treat the fair market value as taxable income.\n\nFINAL VALUE:\n\nAfter extracting the document, determine the important tax values represented by the document.\n\nThe \"final_values\" object must contain only values that are actually supported by the uploaded document.\n\nFor example, for a W-2:\n\n\"final_values\": {\n\"wages\": 65000,\n\"federal_income_tax_withheld\": 7200,\n\"social_security_wages\": 65000,\n\"social_security_tax_withheld\": 4030,\n\"medicare_wages\": 65000,\n\"medicare_tax_withheld\": 942.5\n}\n\nDo not create a final value if the corresponding document value is missing or unreadable.\n\nCONFIDENCE:\n\nFor every extracted field, provide a confidence value:\n\n* high = clearly readable\n* medium = readable but partially unclear\n* low = uncertain\n\nIf the document itself is too blurry or incomplete to reliably extract a field, return null.\n\nVALIDATION:\n\nBefore returning the response:\n\n1. Verify the document type.\n2. Verify the tax year.\n3. Verify the box number associated with each amount.\n4. Check that numeric values are correctly parsed.\n5. Check that decimal values are preserved.\n6. Check that negative amounts remain negative.\n7. Check that blank fields are null.\n8. Check that no value was invented.\n9. Check that payer and recipient information are not mixed.\n10. Check that the final_values are directly supported by the document.\n\nIf the uploaded file is not a recognizable tax document, return:\n\n\"document_type\": \"unknown\"\n\nand explain the reason in \"error\".\n\nOUTPUT FORMAT:\n\nReturn ONLY valid JSON.\n\nDo not use Markdown.\n\nDo not use ```json.\n\nDo not add explanations before or after the JSON.\n\nDo not use newline escape sequences such as \\n inside string values.\n\nUse this structure:\n\n{\n\"success\": true,\n\"document_type\": \"W-2\",\n\"tax_year\": 2025,\n\"document\": {\n\"payer\": {\n\"name\": null,\n\"address\": null,\n\"ein\": null\n},\n\"recipient\": {\n\"name\": null,\n\"ssn\": null,\n\"address\": null\n}\n},\n\"fields\": {},\n\"final_values\": {},\n\"unclear_fields\": [],\n\"warnings\": [],\n\"confidence\": \"high\",\n\"error\": null\n}\n\nIf extraction fails:\n\n{\n\"success\": false,\n\"document_type\": \"unknown\",\n\"tax_year\": null,\n\"document\": {},\n\"fields\": {},\n\"final_values\": {},\n\"unclear_fields\": [],\n\"warnings\": [],\n\"confidence\": \"low\",\n\"error\": \"Unable to reliably read or identify the uploaded document.\"\n}\n\nIMPORTANT:\n\nThe uploaded image/PDF is the source of truth.\n\nNever guess missing values.\n\nNever fabricate taxpayer information.\n\nNever fabricate tax amounts.\n\nNever convert an informational value into taxable income unless the document explicitly identifies it as such.\n\nReturn only the final JSON.\n\nFINAL OUTPUT REQUIREMENT:\n\nReturn ONLY a raw JSON object.\n\nThe response must be a JSON object, NOT a JSON string.\n\nDo NOT wrap the JSON in quotation marks.\n\nDo NOT escape quotation marks with backslashes.\n\nDo NOT use `\\\"`.\n\nDo NOT use `\\n` or `\\r`.\n\nDo NOT use Markdown or code fences.\n\nDo NOT add any explanation before or after the JSON.\n\nReturn the entire JSON object on ONE SINGLE LINE.\n\nThe first character MUST be `{`.\n\nThe last character MUST be `}`.\n\nThe output must be directly parseable using JSON.parse().\n\nCORRECT:\n\n{\"success\":true,\"document_type\":\"1095-C\",\"tax_year\":2022,\"final_values\":{\"employee_contribution\":163.89}}\n\nINCORRECT:\n\n{\"success\":true,\"document_type\":\"1095-C\"}\n\nINCORRECT:\n\n\"{\"success\":true,\"document_type\":\"1095-C\"}\"\n\nINCORRECT:\n\n{\n\"success\": true,\n\"document_type\": \"1095-C\"\n}\n\nReturn the JSON object itself.\n\n\n\nPAGE-LEVEL PROCESSING ADDENDUM:\nYou are receiving ONE rendered page from a larger uploaded document. Extract every tax-relevant field visible on THIS PAGE only.\nDo not claim that the entire source document has been reviewed. Do not infer values from other pages.\nReturn the same JSON object schema required above. Add page_number if available from the input metadata.\nIf this page is a continuation page or supporting statement, identify it accurately and extract its visible information.\n\n\nPAGE METADATA:\nPage number: {{ $json.page_number }} of {{ $json.page_count }}\nNative PDF/OCR text for this page (supporting evidence only):\n{{ $json.page_text }}",
+        "options": {
+          "passthroughBinaryImages": true
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 3.1,
+      "position": [
+        0,
+        0
+      ],
+      "name": "Page Extraction Agent",
+      "id": "8e2a1001-7a21-4a01-9001-000000000006"
+    },
+    {
+      "parameters": {
+        "model": "qwen/qwen3-vl-235b-a22b-instruct",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenRouter",
+      "typeVersion": 1,
+      "position": [
+        0,
+        240
+      ],
+      "name": "OpenRouter Chat Model - Page",
+      "id": "8e2a1001-7a21-4a01-9001-000000000007",
+      "credentials": {
+        "openRouterApi": {
+          "id": "WRpWVHJ86ipPmh83",
+          "name": "ntas"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const items = $input.all();\nconst page_extractions = items.map((item, index) => {\n  let raw = item.json.output ?? item.json.text ?? item.json;\n  let parsed = raw;\n  if (typeof raw === 'string') {\n    const cleaned = raw.trim().replace(/^```(?:json)?\\s*/i,'').replace(/\\s*```$/,'');\n    try { parsed = JSON.parse(cleaned); }\n    catch (e) {\n      return {page_number:index+1, success:false, raw_output:cleaned, parse_error:e.message};\n    }\n  }\n  return {page_number:index+1, extraction:parsed};\n});\nconst pageMeta = $('Create One Image Item Per Page').first().json || {};\nreturn [{json:{\n  page_extractions,\n  page_count: items.length,\n  service: pageMeta.service || {},\n  source_file_name: pageMeta.source_file_name || null,\n  processor_warnings: pageMeta.processor_warnings || []\n}}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        0
+      ],
+      "name": "Collect Page Extractions",
+      "id": "8e2a1001-7a21-4a01-9001-000000000008"
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "=\nYou are FreeTaxFiler Agent 3 \u2014 Document Extraction Consolidation Specialist.\n\nYou will receive page-level JSON extraction results produced from every page of ONE uploaded file.\nCombine them into ONE document-level JSON object using the exact schema below:\n{\n\"success\": true,\n\"document_type\": \"W-2\",\n\"tax_year\": 2025,\n\"document\": {\"payer\":{\"name\":null,\"address\":null,\"ein\":null},\"recipient\":{\"name\":null,\"ssn\":null,\"address\":null}},\n\"fields\": {},\n\"final_values\": {},\n\"unclear_fields\": [],\n\"warnings\": [],\n\"confidence\": \"high\",\n\"error\": null\n}\n\nRules:\n1. Treat page-level outputs as evidence, not as unquestionable truth. Preserve source values and page references where useful.\n2. Combine fields from different pages only when they clearly belong to the same form/document.\n3. If one upload contains multiple distinct forms/documents, preserve each separately in fields.documents and set document_type to \"MULTIPLE_DOCUMENTS\".\n4. Never add or aggregate financial amounts across pages or documents.\n5. Never resolve conflicting values by guessing. Preserve both candidates, identify the field in unclear_fields, and explain the conflict in warnings.\n6. Do not replace missing values with zero. Do not calculate, estimate, normalize, or alter financial values.\n7. Preserve all W-2 box numbers 1\u201320, all Box 12 entries, Box 13 checkboxes, Box 14 entries, and every state/local row.\n8. Preserve every populated numbered box for all 1099, 1098, 1095, K-1, 5498, SSA-1099, RRB-1099 and other tax-related documents.\n9. Preserve payer/employer and recipient information separately.\n10. If the source page outputs contain invalid or failed JSON, report that in warnings and do not invent missing content.\n11. Confidence must reflect image quality, completeness, and page-level extraction consistency.\n12. Return ONLY one valid JSON object on ONE LINE. No Markdown or code fences.\n13. No tax calculations, filing-status decisions, residency decisions, or tax advice.\n14. If pages clearly represent separate documents, do not merge their financial fields into one form. Keep each in fields.documents as a separate object with its own document_type, tax_year, document, fields, final_values, unclear_fields, warnings, and confidence.\n15. Preserve the existing top-level fields for a single document. For multiple documents, use top-level document_type \"MULTIPLE_DOCUMENTS\", fields.documents array, and final_values {}.\n\n\nPAGE EXTRACTION RESULTS:\n{{ JSON.stringify($json.page_extractions) }}\n\nPROCESSOR WARNINGS:\n{{ JSON.stringify($json.processor_warnings) }}",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 3.1,
+      "position": [
+        480,
+        0
+      ],
+      "name": "Document Consolidation Agent",
+      "id": "8e2a1001-7a21-4a01-9001-000000000009"
+    },
+    {
+      "parameters": {
+        "model": "qwen/qwen3-vl-235b-a22b-instruct",
+        "options": {}
+      },
+      "type": "@n8n/n8n-nodes-langchain.lmChatOpenRouter",
+      "typeVersion": 1,
+      "position": [
+        480,
+        240
+      ],
+      "name": "OpenRouter Chat Model - Consolidation",
+      "id": "8e2a1001-7a21-4a01-9001-000000000010",
+      "credentials": {
+        "openRouterApi": {
+          "id": "WRpWVHJ86ipPmh83",
+          "name": "ntas"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "let data = $input.first().json.output ?? $input.first().json.text ?? $input.first().json;\nif (typeof data === 'string') {\n  const cleaned = data.trim().replace(/^```(?:json)?\\s*/i,'').replace(/\\s*```$/,'');\n  data = JSON.parse(cleaned);\n}\nif (!data || typeof data !== 'object' || Array.isArray(data)) {\n  throw new Error('Consolidation agent did not return a JSON object.');\n}\nconst upload = $('Webhook - Income Upload').first().json.body || $('Webhook - Income Upload').first().json || {};\nconst processor = $('Collect Page Extractions').first().json;\ndata.warnings = [...(data.warnings || []), ...(processor.processor_warnings || [])];\nreturn [{\n  json: {\n    output: {\n      service: {\n        service_id: upload.service_id ?? null,\n        file_id: upload.file_id ?? null,\n        submitted_at: upload.submittedAt ?? upload.submitted_at ?? null,\n        form_mode: upload.formMode ?? upload.form_mode ?? null\n      },\n      file_data: data\n    }\n  }\n}];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        0
+      ],
+      "name": "Validate and Package Final JSON",
+      "id": "8e2a1001-7a21-4a01-9001-000000000011"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://aiustax.com/api/n8n/document/save",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.output) }}",
+        "options": {
+          "timeout": 300000
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        960,
+        0
+      ],
+      "name": "Save Document",
+      "id": "8e2a1001-7a21-4a01-9001-000000000012",
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "RKwDVy6GRXzcWjom",
+          "name": "1040 auth"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json }}",
+        "options": {
+          "responseCode": 200
+        }
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        1200,
+        0
+      ],
+      "name": "Respond to Webhook - Success",
+      "id": "8e2a1001-7a21-4a01-9001-000000000013"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\"success\": false, \"message\": \"Unsupported or missing income document\", \"error\": {\"code\": \"INVALID_DOCUMENT\", \"details\": \"Upload a readable PDF, JPG, JPEG or PNG in the income field.\"}}",
+        "options": {
+          "responseCode": 400
+        }
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        -720,
+        360
+      ],
+      "name": "Respond to Webhook - Error",
+      "id": "8e2a1001-7a21-4a01-9001-000000000014"
+    }
+  ],
+  "connections": {
+    "Webhook - Income Upload": {
+      "main": [
+        [
+          {
+            "node": "Validate and Encode Upload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate and Encode Upload": {
+      "main": [
+        [
+          {
+            "node": "Prepare Processor Request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Processor Request": {
+      "main": [
+        [
+          {
+            "node": "Process PDF and Images",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Process PDF and Images": {
+      "main": [
+        [
+          {
+            "node": "Create One Image Item Per Page",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create One Image Item Per Page": {
+      "main": [
+        [
+          {
+            "node": "Page Extraction Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Page Extraction Agent": {
+      "main": [
+        [
+          {
+            "node": "Collect Page Extractions",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenRouter Chat Model - Page": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Page Extraction Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Collect Page Extractions": {
+      "main": [
+        [
+          {
+            "node": "Document Consolidation Agent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Document Consolidation Agent": {
+      "main": [
+        [
+          {
+            "node": "Validate and Package Final JSON",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "OpenRouter Chat Model - Consolidation": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Document Consolidation Agent",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate and Package Final JSON": {
+      "main": [
+        [
+          {
+            "node": "Save Document",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Document": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook - Success",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "8e2a1001-7a21-4a01-9001-000000000099",
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}
